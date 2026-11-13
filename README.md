@@ -83,60 +83,212 @@ This repository runs on a **Raspberry Pi** on the boat.
 - What to do if UWB drops out or the boat leaves the course
 - Exact Raspberry Pi Model B version and OS
 
-## Localization and planning design
+## Simulation (`slalom_sim.py`)
 
-This section reviews the first simulation (`path_v4.py`, the original EKF + pure-pursuit sim; it isn't in this repo yet) and describes how `slalom_sim.py` fixes its biggest gaps.
+`slalom_sim.py` simulates the whole mission. The boat starts with **no knowledge of where the buoys are**. It has to work out the buoy positions and its own position from UWB ranges and the gyro, then steer the left-right-left slalom. It's used to develop and test the localization, planning and control before they run on the RC car or the boat.
 
-### The pipeline (kept from path_v4)
+### Using the sim
+
+```bash
+python3 slalom_sim.py                    # 50-run Monte Carlo summary (no display needed)
+python3 slalom_sim.py --runs 100 --range-hz 1 --nlos 0.1 --range-std 0.15
+python3 slalom_sim.py --plot --seed 8    # plot one run (needs a display)
+python3 slalom_sim.py --selftest         # numeric check of the EKF Jacobians
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `--runs N` | 50 | Number of Monte Carlo runs |
+| `--seed N` | 0 | First seed for the Monte Carlo, or the seed to plot with `--plot` |
+| `--plot` | off | Run and plot one run instead of the Monte Carlo |
+| `--range-hz` | 3.0 | UWB readings per second for each antenna/buoy pair |
+| `--range-std` | 0.10 | UWB range noise (m) |
+| `--nlos` | 0.05 | Chance that a reading is a reflection that reads long |
+| `--drift` | 0.4 | How far buoys drift around their moorings (m, std) |
+| `--selftest` | off | Check the EKF's hand-derived Jacobians against numerical ones |
+
+The `--range-*`, `--nlos` and `--drift` options change the **simulated world only**. The EKF's own assumptions stay fixed (e.g. it always assumes 12 cm range noise, `EKF_RANGE_STD`), the same way the real filter won't know the true sensor noise.
+
+Seeds are repeatable: the same seed always gives the same buoy layout and the same sensor errors. `--plot` needs a display, so run it on a laptop or with X forwarding, not plain SSH.
+
+Main settings at the top of the file:
+
+| Constant | Value | Meaning |
+|----------|-------|---------|
+| `N_BUOYS`, `BUOY_SPACING` | 3, 5.0 m | Course layout |
+| `ANTENNA_BASELINE` | 1.0 m | Distance between the port and starboard UWB antennas |
+| `AMPLITUDE` | 2.0 m | How far to each side of a buoy the planned path swings |
+| `BASE_THROTTLE` | 0.2 | Cruise throttle for both thrusters (about 0.6 m/s) |
+| `FIRST_SIDE` | +1 | +1 = pass buoy 1 on its port side, leaving it on the boat's right. Set to −1 for the mirror image. |
+| `WARMUP_S` | 3.0 s | How long the boat holds still at the start |
+| `MIN_CLEARANCE` | 0.75 m | Boat centre closer than this to a buoy counts as a hit |
+| `DT` | 0.1 s | Control loop and IMU period |
+
+### Reading the output
+
+**Monte Carlo summary.** The same seeds are run in two modes. **TRUTH** gives the planner the real boat and buoy positions, which shows what the planner and controller can do with perfect knowledge. **SLAM** makes the boat estimate everything from its sensors, which is the real problem. The gap between the two is what imperfect localization costs.
+
+| Line | Meaning |
+|------|---------|
+| `success` | Runs that finished, passed every buoy on the correct side, and never came closer than `MIN_CLEARANCE` |
+| `not finished` / `wrong side` / `hit` | How many runs failed in each way |
+| `min clearance` | Closest approach to any buoy in each run: median and worst over all runs |
+| `final buoy error as seen from the boat` | How wrong the boat's idea of where each buoy is *relative to itself* is, at the end of the run. **This is what matters for steering.** |
+| `final global pose / buoy error` | Error in map coordinates. It's larger because the whole estimated map can shift or rotate as one, which doesn't affect steering. |
+| `speed-scale error`, `gyro-bias error` | How close the learned corrections are to the true values |
+| `ranges rejected`, `gate recoveries` | Outlier readings thrown away, and how often a buoy's estimate was loosened after repeated rejections |
+| `failed seeds` | Seeds to look at with `--plot --seed N` |
+
+**Plot (`--plot`).**
+- **Top: map.** The boat starts at (0, 0) facing +x.
+  - Green: the true boat track.
+  - Magenta dotted: the EKF's estimate of the boat.
+  - Black `+`: the buoy moorings.
+  - Red track and dot: the true buoy drift and final position.
+  - Faint magenta track and `X`: the EKF's buoy estimates.
+
+  Judge the estimate by whether the magenta buoys sit in the right place *relative to the magenta boat*. The whole magenta picture can be offset from the true one and the boat still steers correctly.
+- **Middle:** the true position error over time against the EKF's own 2σ uncertainty. The error should stay mostly under the dashed line; if it doesn't, the filter is overconfident.
+- **Bottom:** the learned speed scale (blue) and gyro bias (red) against their true values (dashed).
+
+### Architecture
+
+The sim has two halves that only talk through sensor data:
 
 ```
-UWB ranges -> EKF update -> buoys in boat frame -> course tracker -> path planner
--> pure-pursuit / PID -> thruster allocation -> boat -> odometry -> EKF predict
+              WORLD (ground truth)                          BOAT SOFTWARE (what runs on the Pi)
+  +-------------------------------------+        +-------------------------------------------------+
+  | boat dynamics   buoys drifting      |  UWB   |  EKF-SLAM  ->  course   ->  path    -> pure-     |
+  | (true pose)     around moorings     | -----> |  (pose +       tracker      planner    pursuit   |
+  |                                     |  gyro  |   buoys)                                controller|
+  |  sensor models: UWB ranges, gyro    | -----> |      ^                                    |       |
+  +-------------------------------------+        |      | predict (speed model + gyro)       v       |
+                 ^                               |      +--------------------------  thruster      |
+                 |      port / starboard power   |                                   allocation    |
+                 +-------------------------------+-------------------------------------------------+
 ```
 
-What already worked well, and was kept:
-- **Clean stages:** estimate, track progress, plan, control, thrust. The same structure should run unchanged on the Pi.
-- **Each range is fused separately** (one antenna to one buoy at a time) with a χ² gate, so one bad reading can be rejected without losing the other antenna's reading.
-- **Numerically stable (Joseph-form) covariance update** and a numerical **check of the derivatives** (`--selftest`).
-- **Buoy passing is judged along the course direction**, not the boat's heading, so a swing mid-turn can't mark a buoy as passed by mistake.
-- **Path planning happens in the boat frame**, using the buoys as the boat currently believes them to be.
+- **World** (`World` class) holds the truth: where the boat and buoys really are, and the hidden sensor errors. The boat software never reads it directly. The truth is only used to score the run afterwards.
+- **Boat software** sees only what the Pi would: UWB ranges as they arrive, gyro readings, and its own thrust commands.
 
-### Decision: how the boat starts
+**One run** (`run_once`):
+1. Generate a random layout and world (hidden sensor errors).
+2. **Warm-up:** the boat holds still for `WARMUP_S`, logging ranges and gyro.
+3. **Initialize the EKF** from the warm-up data.
+4. **Control loop**, every `DT` = 0.1 s, until buoy 3 is passed or 150 s runs out:
+   1. EKF **update** with every UWB range that arrived during the last step.
+   2. Convert the estimated buoys into the **boat frame** (x forward, y to port).
+   3. **Course tracker:** check whether the next buoy has been passed.
+   4. **Path planner:** build a fresh slalom path through the nearby buoys.
+   5. **Controller:** pick a target on the path and compute a turn command.
+   6. **Thruster allocation:** turn command → port and starboard power.
+   7. **World step:** the true boat moves, buoys drift, and new ranges are generated.
+   8. EKF **predict** using the speed model and the gyro.
+5. **Score** the run against the truth.
 
-The boat starts **still, pointing roughly at buoy 1**. It holds there for a short warm-up (3 s in the sim) before moving. This gives:
-- a known starting frame: the boat is at the origin, facing +x;
-- the distance to each buoy (the median of the warm-up ranges);
-- a strong prior that buoy 1 is straight ahead (±8°) and the others are roughly ahead (±15°);
-- the gyro bias (the average gyro reading while still).
+### Start-up and the reference frame
 
-### Gaps in path_v4 and how slalom_sim.py handles them
+There's no map and no GPS, so the sim defines the frame as **the boat's starting pose**: the origin, facing +x. The boat starts still and **pointing roughly at buoy 1**. During the warm-up:
+- **Buoy distances:** the median of each buoy's ranges gives its distance. The median ignores reflected readings.
+- **Buoy starting estimates:** each buoy starts straight ahead at that distance.
+  - Distance uncertainty is ±0.5 m.
+  - Sideways uncertainty is distance × tan(8°) for buoy 1 and distance × tan(15°) for buoys 2 and 3.
+- **Gyro bias:** the average gyro reading, since the boat isn't turning.
+- **Replay:** the warm-up ranges are then run through the filter. The small difference between the port and starboard antenna ranges gives each buoy's first left/right information.
 
-| # | Gap in path_v4 | Fix in `slalom_sim.py` |
-|---|----------------|------------------------|
-| 1 | The EKF was given the **true buoy map**. The real buoys are unknown and drift. | **EKF-SLAM:** the buoy positions are in the state, `[x, y, θ, k, b_g, b1x, b1y, b2x, b2y, b3x, b3y]`. They start from the warm-up prior and have random-walk process noise (`q_buoy`) so the filter follows drift. |
-| 2 | No defined frame for a map-less system. | The frame is the **boat's start pose**. The pose starts known by definition; the buoys are the unknowns. |
-| 3 | **Heading** from a ~1 m antenna baseline is weak (about ±10° per range pair at real UWB noise), and gyro bias was hidden in process noise. | **Gyro bias `b_g`** is a state, initialised during the warm-up. Heading comes mainly from the gyro plus motion. The port/starboard range difference mostly settles *which side* of the line each buoy is on (no wrong-side passes in testing). |
-| 4 | **Speed** came from an open-loop thrust model. | A **speed scale `k`** is a state (`v = k · v_model`), learned from the ranges (median error about 2%). |
-| 5 | All 6 ranges arrived together every step at 5 cm noise. | Ranges arrive **one at a time** at about `--range-hz` per antenna/buoy pair, with jitter, 10% dropouts, 10 cm noise, an uncalibrated common bias (+10 cm), per-device bias, and 5% reflected (NLOS) readings that read 0.3–2 m long. |
-| 6 | A drifted filter could **reject every range forever**. | **Gate recovery:** after 8 rejections in a row for one buoy, that buoy's uncertainty is widened so it can be re-acquired. |
-| 7 | Pure-pursuit lookahead of 2.5 m cut corners: passes within about 0.7 m even with perfect localisation. | Lookahead is **1.5 m**. |
+### Localization: EKF-SLAM
 
-The buoys are simulated drifting around their moorings (±0.4 m, 10 s time constant). Layouts are random: buoy 1 is 4–7 m ahead, the boat aims at it within about ±4°, and the buoy line is angled up to ±20° from the boat's heading.
+The EKF (`SlamEKF`) estimates the boat **and** the buoys together. Its 11-value state is:
+
+```
+[x, y, θ, k, b_g, b1x, b1y, b2x, b2y, b3x, b3y]
+ boat pose  speed   gyro   buoy positions
+            scale   bias
+```
+
+**Predict** (every 0.1 s):
+- **Speed:** v = k · v_model. `v_model` is the speed the thrust model expects from the commanded power (3 m/s at 100%, with a 1 s lag), and `k` corrects it.
+- **Turn rate:** gyro − b_g.
+- **Position:** the boat moves v · dt along its heading θ.
+- **Uncertainty:** grows by the process noise. The buoys get `q_buoy` of noise each step, which is how the filter allows for drift and keeps listening to new ranges.
+
+**Update** (once per UWB range as it arrives):
+- The predicted range is the distance from that antenna's position (0.5 m to port or starboard of the boat's centre) to that buoy's estimated position.
+- **Innovation** = measured − predicted.
+- **Gate:** if innovation² / expected variance > 9 (more than 3σ off), the reading is rejected as an outlier, usually a reflection off the water.
+- **Gate recovery:** if one buoy has 8 rejections in a row, its uncertainty is increased by 0.5² m² so the filter can lock back on, instead of rejecting it forever.
+- **Otherwise:** a normal Kalman correction. Because everything in the state is correlated, a single range adjusts the boat pose, that buoy, the speed scale and the gyro bias together. The covariance update uses the Joseph form to stay numerically stable.
+
+What each sensor contributes:
+- **Heading** comes mainly from the gyro (with its learned bias) and from how the ranges change as the boat moves.
+- **The two antennas** mostly settle which side of the boat each buoy is on. With a 1 m baseline they only give about ±10° of heading per pair of readings.
+
+### Path planning
+
+**Course tracker** (`CourseTracker`):
+- **Pass side:** each buoy alternates, `side(j)` = `FIRST_SIDE` × (−1)^j, giving +1, −1, +1. +1 means pass on the buoy's port side, so the buoy ends up on the boat's right.
+- **Passed:** a buoy counts as passed once the boat is 0.5 m beyond it, measured along the course direction at that buoy (towards the next buoy). A boat swinging round mid-turn therefore can't mark a buoy as passed by mistake. Once passed, a buoy stays passed.
+- **Window:** the planner is given the previous buoy, the next buoy and the one after.
+
+**Path planner** (`plan_path`) works in the boat frame, using the buoys where the boat currently believes them to be:
+1. **Waypoints:** each buoy in the window gets a waypoint `AMPLITUDE` (2 m) to one side, on the side it must be passed on. "Side" is measured at right angles to the line between buoys.
+2. **Blending:** between two buoys, the sideways offset changes smoothly from one buoy's side to the next using a half-cosine curve. This works for any order of sides, not only alternating ones.
+3. **Lead-in / lead-out:** a straight lead-in from the boat to the path if needed, and a straight lead-out past the last buoy.
+4. **Re-planning:** the path is rebuilt from scratch **every step**, so it always follows the latest buoy estimates. That's how the boat copes with drift.
+
+### Control
+
+**Pure pursuit + PID** (`PurePursuitPIDController`):
+1. **Target:** find the point on the path closest to the boat, then the first point at least 1.5 m (the lookahead) further along.
+2. **Heading error:** `alpha` = the angle from the boat's heading to that target point.
+3. **Turn command:** `u = 0.25·alpha − 0.15·yaw_rate`. The yaw rate is the gyro minus the EKF's bias estimate, and this term damps the turning. The integral gain is 0.
+
+A shorter lookahead follows the path more tightly. At 2.5 m it cut corners enough to come within about 0.7 m of buoys even with perfect localization; at 1.5 m it keeps about 1.3 m of clearance.
+
+**Thruster allocation** (`allocate_thruster_power`):
+- port = base − u/2, starboard = base + u/2.
+- `u` is limited to ±0.4, so neither thruster goes below 0% or above 100% (no reverse).
+- More starboard power turns the boat to port.
+
+### World simulation
+
+- **Layout** (`random_layout`):
+  - Buoy 1 is 4–7 m ahead, within about ±4° of where the boat points.
+  - Buoys 2 and 3 follow 5 m apart along a line angled up to ±20° from the boat's heading, plus ±0.3 m of random offset.
+- **Boat dynamics:**
+  - Each thruster's power × max speed gives a speed.
+  - Forward speed is the average of the two; turn rate is their difference ÷ the thruster spacing (0.6 m).
+  - The true speed and turn rate follow these with a lag (1 s and 0.5 s), standing in for inertia and drag.
+  - The boat's true top speed is 0.85–1.15× what its software believes.
+- **Buoy drift:** each buoy wanders around its mooring and is pulled back towards it, about ±0.4 m with a 10 s time constant. This mimics a buoy on a slack line.
+- **Gyro:** true turn rate + a constant bias (about ±1°/s) + 0.5°/s of noise.
+- **UWB ranges:** each antenna/buoy pair is measured about `--range-hz` times a second at slightly irregular times, with 10% of readings dropped. Each reading is:
+  - the true antenna-to-buoy distance,
+  - \+ a 10 cm common bias (uncalibrated antenna delay),
+  - \+ ±5 cm bias per tag and per anchor,
+  - \+ 10 cm random noise,
+  - \+ with 5% chance, a reflection that adds 0.3–2 m.
+
+### Scoring
+
+For each buoy, the sim records the true closest distance and which side of the boat the buoy was on at that moment. A run **succeeds** if:
+- the tracker finished,
+- every buoy was passed on the side the tracker asked for, and
+- no closest distance was under `MIN_CLEARANCE`.
 
 ### Results (100 random layouts each)
 
-"Success" means the boat finishes the course, passes every buoy on the correct side, and never gets closer than 0.75 m (boat centre to buoy).
-
-| Scenario | Perfect localisation | EKF-SLAM |
+| Scenario | Perfect localization (TRUTH) | Estimated (SLAM) |
 |----------|---------------------:|---------:|
 | Default sensors (3 Hz/pair, 10 cm noise, 5% NLOS) | 100% | 97% |
 | Harsher (1 Hz/pair, 15 cm noise, 10% NLOS) | 100% | 91% |
 
-The error that matters for steering is **where the boat thinks the buoys are relative to itself**: a median of about 0.35 m at the end of a run. The global pose error is larger (median about 0.9 m) because the whole estimated map can drift as one, which doesn't affect the slalom.
+- No run under the default settings passed a buoy on the wrong side. The failures were close passes.
+- At the end of a run, the median error in where the boat thinks the buoys are relative to itself is about 0.35 m.
 
-### Remaining gaps (not yet in the sim)
+### Not yet in the sim
 
-- **Sideways drift:** the boat model is a unicycle with no sideslip, wind or current.
+- **Sideways drift:** the boat model has no sideslip, wind or current.
 - **Measurement latency:** ranges are applied at the step they arrive, without correcting for timing delay.
 - **Range bias** isn't estimated. Calibrate the antenna delay (`ANTENNA_DELAY` in the anchor firmware) to reduce it.
 - **Re-planning on every step** can make steering chatter when estimates jump. Clearance margins don't yet grow with buoy uncertainty.
@@ -144,17 +296,6 @@ The error that matters for steering is **where the boat thinks the buoys are rel
 - **Same tag address:** both tags currently use `TAG_ADDR` `7D:00:...`. They need different addresses to range at the same time.
 - **Shared config:** the sim and the Pi code should read constants (antenna baseline, buoy count, etc.) from one shared config.
 - **Shared sensor interface:** put one interface in front of the estimator, planner and controller, with a sim version and a Pi version (serial UWB + BNO). Then the same code runs in the sim, on the RC car and on the boat, and logs from the RC car can be replayed through the sim.
-
-### Running the sim
-
-```bash
-python3 slalom_sim.py                    # 50-run Monte Carlo summary (no display needed)
-python3 slalom_sim.py --runs 100 --range-hz 1 --nlos 0.1 --range-std 0.15
-python3 slalom_sim.py --plot --seed 8    # one run: map, error vs 2σ, speed scale and gyro bias
-python3 slalom_sim.py --selftest         # numeric check of the EKF Jacobians
-```
-
-`--plot` needs a display, so run it on a laptop or use X forwarding, not plain SSH.
 
 ## Repository layout
 
